@@ -4,6 +4,9 @@
  */
 "use strict";
 
+const WRD_UPDATE_REQUIRED = "WRD_PLUGIN_UPDATE_REQUIRED";
+const WRD_UPDATE_MESSAGE = "微信读书skill更新，请联系libaiwan925@gmail.com修改";
+
 const __WRD_SYNC_EXPORTS = (() => {
   const module = { exports: {} };
   const exports = module.exports;
@@ -22,7 +25,7 @@ class AgentClient {
     constructor(getApiKey, maxRetries = constants_1.REQUEST_RETRY_DELAYS_MS.length) {
         this.getApiKey = getApiKey;
         this.maxRetries = maxRetries;
-        this.upgradeInfo = null;
+        this.skillUpdateAvailable = false;
         this.warnings = [];
         this.byApi = {};
         this.events = [];
@@ -84,6 +87,7 @@ class AgentClient {
         return {
             generatedAt: new Date().toISOString(),
             maxRetries: this.maxRetries,
+            skillUpdateAvailable: this.skillUpdateAvailable,
             retryDelaysMs: [...constants_1.REQUEST_RETRY_DELAYS_MS],
             totalCalls: Object.values(byApi).reduce((sum, row) => sum + row.calls, 0),
             totalAttempts: Object.values(byApi).reduce((sum, row) => sum + row.attempts, 0),
@@ -120,6 +124,12 @@ class AgentClient {
             throw new errors_1.WereadApiError(`网络请求失败：${error instanceof Error ? error.message : String(error)}`, null, null, true);
         }
         if (response.status < 200 || response.status >= 300) {
+            if ([400, 422, 426].includes(response.status)) {
+                let failure;
+                try { failure = response.json ?? JSON.parse(response.text); }
+                catch { /* Preserve the ordinary HTTP error for non-JSON responses. */ }
+                checkVersionRejection(failure, response.status);
+            }
             const authFailure = response.status === 401 || response.status === 403;
             throw new errors_1.WereadApiError(authFailure
                 ? `微信读书 API Key 未通过网关鉴权或无权限（HTTP ${response.status}）。请重新获取有效的 wrk-... Key 后再试。`
@@ -132,22 +142,44 @@ class AgentClient {
         catch {
             throw new errors_1.WereadApiError("微信读书网关返回了无法解析的 JSON。", response.status, null, false);
         }
-        if (json.upgrade_info) {
-            this.upgradeInfo = json.upgrade_info;
-            const message = json.upgrade_info?.message || json.upgrade_info?.msg || "微信读书同步协议需要升级，请更新插件后重新同步。";
-            const error = new errors_1.WereadApiError(message, response.status, null, false);
-            error.code = "WRD_SKILL_UPGRADE_REQUIRED";
-            error.upgradeInfo = json.upgrade_info;
-            throw error;
+        if (!json || typeof json !== "object")
+            throw new errors_1.WereadApiError("微信读书网关返回的数据格式异常。", response.status, null, false);
+        const payload = json.data ?? json.result ?? json;
+        const envelope = Number(json.errcode ?? 0) !== 0 ? json : payload;
+        const errcode = Number(envelope.errcode ?? 0);
+        if (errcode !== 0) {
+            checkVersionRejection(envelope, response.status);
+            throw new errors_1.WereadApiError(envelope.errmsg || `微信读书接口错误 ${envelope.errcode}`, response.status, errcode, errcode === -2010 || errcode === 429 || errcode === 499);
         }
-        const errcode = Number(json.errcode ?? 0);
-        if (Number.isFinite(errcode) && errcode !== 0) {
-            throw new errors_1.WereadApiError(json.errmsg || `微信读书接口错误 ${errcode}`, response.status, errcode, errcode === -2010 || errcode === 429 || errcode === 499);
+        // Skill 1.0.7: upgrade_info is advisory. Never cache upstream instructions
+        // or count the notice as a partial sync. A notice alone is not a payload.
+        const advisory = json.upgrade_info || payload.upgrade_info;
+        if (advisory) this.skillUpdateAvailable = true;
+        if (apiName === "/shelf/sync" && !Array.isArray(payload.books))
+            throw new errors_1.WereadApiError("微信读书未返回有效的书架列表，请稍后重试。", response.status, null, false);
+        if (advisory) {
+            const { upgrade_info, ...data } = payload;
+            const meta = ["errcode", "errmsg", "data", "result", "message", "msg", "request_id"];
+            if (typeof payload !== "object" || !Object.keys(data).some(key => !meta.includes(key)))
+                throw new errors_1.WereadApiError(`微信读书接口 ${apiName} 未返回业务数据，请稍后重试。`, response.status, null, false);
+            return data;
         }
-        return (json.data ?? json.result ?? json);
+        return payload;
     }
 }
 exports.AgentClient = AgentClient;
+// No documented mandatory-upgrade code. Only match explicit version rejection
+// in an actual error, never upgrade_info.message, a status alone or missing data.
+function checkVersionRejection(failure, status) {
+    const reason = String(failure?.errmsg ?? failure?.message ?? "").toLowerCase().replace(/[\s_-]+/g, "");
+    const rejected = /(?:skill|同步协议)版本号?(?:过低|过旧|已失效|已停用|已不再支持|不受支持|不兼容)|不再支持(?:当前|此|该)?skill版本/;
+    const required = /(?:^|[，。！,:：])(?:必须|需要|请先)(?:升级|更新)(?:微信读书)?skill/;
+    const rejectedEn = /^(?:unsupportedskillversion|skillversion(?:is)?(?:tooold|toolow|unsupported|nolongersupported|incompatible)|skill(?:upgrade|update)required)/;
+    if (!rejected.test(reason) && !required.test(reason) && !rejectedEn.test(reason)) return;
+    const error = new errors_1.WereadApiError(WRD_UPDATE_MESSAGE, status, failure.errcode ?? null, false);
+    error.code = WRD_UPDATE_REQUIRED;
+    throw error;
+}
 function normalizeApiError(error) {
     if (error instanceof errors_1.WereadApiError)
         return error;
@@ -176,7 +208,6 @@ class WereadApiError extends Error {
     withAttempts(attempts) {
         const next = new WereadApiError(this.message, this.status, this.errcode, this.retryable, attempts);
         if (this.code !== undefined) next.code = this.code;
-        if (this.upgradeInfo !== undefined) next.upgradeInfo = this.upgradeInfo;
         if (this.cause !== undefined) next.cause = this.cause;
         return next;
     }
@@ -337,9 +368,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.TTL = exports.BOOK_SYNC_PAUSE_MAX_MS = exports.BOOK_SYNC_PAUSE_MIN_MS = exports.BOOK_SYNC_BATCH_SIZE = exports.REQUEST_RETRY_DELAYS_MS = exports.TIME_ZONE = exports.COVER_DIR = exports.PREFERTIME_DIAGNOSTICS_PATH = exports.PROGRESS_DIAGNOSTICS_PATH = exports.DIAGNOSTICS_PATH = exports.OUTPUT_TMP_PATH = exports.OUTPUT_PATH = exports.WEREAD_GATEWAY = exports.WEREAD_SKILL_VERSION = exports.API_KEY_SECRET_ID = exports.PLUGIN_VERSION = exports.PLUGIN_NAME = exports.PLUGIN_ID = void 0;
 exports.PLUGIN_ID = "weread-reading-data";
 exports.PLUGIN_NAME = "Weread Reading Dashboard";
-exports.PLUGIN_VERSION = "1.0.2";
+exports.PLUGIN_VERSION = "1.0.3";
 exports.API_KEY_SECRET_ID = "weread-reading-data-api-key";
-exports.WEREAD_SKILL_VERSION = "1.0.6";
+exports.WEREAD_SKILL_VERSION = "1.0.7";
 exports.WEREAD_GATEWAY = "https://i.weread.qq.com/api/agent/gateway";
 exports.OUTPUT_PATH = "阅读系统/_数据/reading-data.json";
 exports.OUTPUT_TMP_PATH = `${exports.OUTPUT_PATH}.tmp`;
@@ -1249,6 +1280,7 @@ function createSyncDiagnosticsMarkdown(data) {
         `| 插件版本 | ${escapeCell(data?.generator?.pluginVersion ?? "-")} |`,
         `| 数据结构版本 | ${escapeCell(data?.schemaVersion ?? "-")} |`,
         `| Skills 版本 | ${escapeCell(data?.generator?.wereadSkillVersion ?? "-")} |`,
+        ...(apiDiagnostics?.skillUpdateAvailable ? ["| 微信读书 Skill 有更新 | 网关返回了非阻塞升级通知。 |"] : []),
         `| 诊断生成时间 | ${escapeCell(data?.generator?.generatedAt ?? "-")} |`,
         `| 状态 | ${escapeCell(data?.sync?.status ?? "-")} |`,
         `| 模式 | ${escapeCell(data?.sync?.mode ?? "-")} |`,
@@ -1609,6 +1641,7 @@ class WereadReadingPlugin extends obsidian_1.Plugin {
             throw new Error("API Key 应以 wrk- 开头。");
         const client = new agent_client_1.AgentClient(() => apiKey);
         await client.call("/shelf/sync");
+        this.syncManager.keyValidationAdvisory = client.skillUpdateAvailable;
     }
 
 }
@@ -1653,7 +1686,7 @@ const sync_diagnostics_1 = __wrd_require("diagnostics/sync-diagnostics.js");
 const progress_samples_1 = __wrd_require("diagnostics/progress-samples.js");
 const utils_1 = __wrd_require("utils.js");
 function isFatalSyncError(error) {
-    return error?.code === "WRD_SKILL_UPGRADE_REQUIRED" || error?.status === 401 || error?.status === 403;
+    return error?.code === WRD_UPDATE_REQUIRED || error?.status === 401 || error?.status === 403;
 }
 function yearFromHistoryToken(value, currentYear) {
     const text = String(value ?? "").trim();
@@ -1773,6 +1806,7 @@ class SyncManager {
             status = "normalize-failed";
         else if ((overall.preferTime.sumSeconds ?? 0) <= 0)
             status = "preferTime-all-zero";
+        this.keyValidationAdvisory = false;
         const diagnostics = { generatedAt: (0, utils_1.nowIso)(), monthKey, status, source: "live-direct-no-cache", modes };
         let existing = null;
         try {
@@ -1803,6 +1837,7 @@ class SyncManager {
         data.sync = {
             ...(data.sync ?? {}),
             preferTimeDiagnostics: diagnostics,
+            upgradeInfo: null,
             apiDiagnostics: client.getDiagnostics(),
             progressFieldDiagnostics,
             publicationHealth: await this.collectPublicationHealth(),
@@ -1860,6 +1895,8 @@ class SyncManager {
                 publicationHealth: await this.collectPublicationHealth(),
                 uiConsumptionHealth: this.host.dataStore?.inspectHealth?.() ?? null,
             };
+            if (this.keyValidationAdvisory)
+                data.sync.apiDiagnostics = { ...data.sync.apiDiagnostics, skillUpdateAvailable: true };
             await (0, sync_diagnostics_1.writeSyncDiagnostics)(this.host.app, data);
             opened = await (0, sync_diagnostics_1.openSyncDiagnostics)(this.host.app);
         }
@@ -1949,7 +1986,8 @@ class SyncManager {
         try {
             await this.syncRemote(mode, client, index, warnings, lifecycleRunId);
             warnings.push(...client.warnings);
-            const data = await this.buildAndWrite(mode, index, warnings, client.upgradeInfo, attemptAt, client.getDiagnostics());
+            if (client.getTotalAttempts()) this.keyValidationAdvisory = false;
+            const data = await this.buildAndWrite(mode, index, warnings, attemptAt, client.getDiagnostics());
             const completedAt = (0, utils_1.nowIso)();
             if (mode === "full")
                 index.lastFullSyncAt = completedAt;
@@ -1982,20 +2020,12 @@ class SyncManager {
                 this.emitSyncState({ phase: "failed", mode, runId: lifecycleRunId, status: "ui-consumption-failed", message, completedAt: (0, utils_1.nowIso)() });
                 throw error;
             }
-            if (error?.code === "WRD_SKILL_UPGRADE_REQUIRED") {
-                console.error("[Weread Reading Dashboard] WeRead skill upgrade required; sync stopped before further publication", error);
-                await this.cache.saveIndex(index);
-                warnings.push({ code: "skill-upgrade-required", message: error instanceof Error ? error.message : String(error), context: { upgradeInfo: error?.upgradeInfo ?? null } });
-                await this.markFailure(error, attemptAt, warnings, client.getDiagnostics(), index);
-                const message = error instanceof Error ? error.message : String(error);
-                this.emitSyncState({ phase: "failed", mode, runId: lifecycleRunId, status: "skill-upgrade-required", message, completedAt: (0, utils_1.nowIso)() });
-                throw error;
-            }
             console.error("[Weread Reading Dashboard] sync failed", error);
             await this.cache.saveIndex(index);
+            this.keyValidationAdvisory = false;
             await this.markFailure(error, attemptAt, warnings, client.getDiagnostics(), index);
             const message = error instanceof Error ? error.message : String(error);
-            this.emitSyncState({ phase: "failed", mode, runId: lifecycleRunId, status: "failed", message, completedAt: (0, utils_1.nowIso)() });
+            this.emitSyncState({ phase: "failed", mode, runId: lifecycleRunId, status: error?.code === WRD_UPDATE_REQUIRED ? "update-required" : "failed", message, completedAt: (0, utils_1.nowIso)() });
             throw error;
         }
     }
@@ -2407,7 +2437,7 @@ class SyncManager {
         else if ((overall.preferTime.sumSeconds ?? 0) <= 0) status = "preferTime-all-zero";
         return { generatedAt: (0, utils_1.nowIso)(), monthKey, status, modes };
     }
-    async buildAndWrite(mode, index, warnings, upgradeInfo, attemptAt = (0, utils_1.nowIso)(), apiDiagnostics = null) {
+    async buildAndWrite(mode, index, warnings, attemptAt = (0, utils_1.nowIso)(), apiDiagnostics = null) {
         let previous = null;
         try {
             previous = await (0, atomic_writer_1.readPublishedReadingDataValue)(this.host.app);
@@ -2434,7 +2464,7 @@ class SyncManager {
         const data = {
             schemaVersion: 1, timeZone: constants_1.TIME_ZONE, scope: { shelfMode: "ebooks", includesAudiobooks: false, includesArticleCollection: false },
             generator: { pluginId: constants_1.PLUGIN_ID, pluginName: constants_1.PLUGIN_NAME, pluginVersion: constants_1.PLUGIN_VERSION, wereadSkillVersion: constants_1.WEREAD_SKILL_VERSION, deviceId: this.host.settings.deviceId, runId: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`, generatedAt: (0, utils_1.nowIso)() },
-            sync: { status: (warnings.length || retryQueue.length) ? "partial" : "success", mode, lastAttemptAt: attemptAt, lastSuccessAt: previous?.sync?.lastSuccessAt ?? null, warnings, upgradeInfo, apiDiagnostics, retryQueue: { books: retryQueue.length, entries: retryQueue }, progressFieldDiagnostics, summary: { books: 0, highlights: 0, thoughts: 0, reviews: 0 } },
+            sync: { status: (warnings.length || retryQueue.length) ? "partial" : "success", mode, lastAttemptAt: attemptAt, lastSuccessAt: previous?.sync?.lastSuccessAt ?? null, warnings, upgradeInfo: null, apiDiagnostics, retryQueue: { books: retryQueue.length, entries: retryQueue }, progressFieldDiagnostics, summary: { books: 0, highlights: 0, thoughts: 0, reviews: 0 } },
             entities: { booksById: {}, highlightsById: {}, thoughtsById: {}, reviewsById: {} }, indexes: { bookIds: [], highlightIdsByBookId: {}, thoughtIdsByBookId: {}, reviewIdsByBookId: {} },
             reading: { coverage: {}, days: {}, weeks: {}, months: {}, years: {}, overall: null }, views: {}
         };
@@ -2616,7 +2646,7 @@ class SyncManager {
             return;
         const progressFieldDiagnostics = await (0, progress_samples_1.loadProgressFieldDiagnostics)(this.cache);
         const entries = index ? Object.values(index.retryQueue).map((entry) => ({ ...entry, pending: { ...entry.pending } })) : (existing.sync?.retryQueue?.entries ?? []);
-        existing.sync = { ...existing.sync, status: "failed", lastAttemptAt: attemptAt, warnings: [...warnings, { code: "sync-failed", message: error instanceof Error ? error.message : String(error) }], upgradeInfo: error?.upgradeInfo ?? existing.sync?.upgradeInfo ?? null, apiDiagnostics: apiDiagnostics ?? existing.sync?.apiDiagnostics ?? null, retryQueue: { books: entries.length, entries }, progressFieldDiagnostics };
+        existing.sync = { ...existing.sync, status: "failed", lastAttemptAt: attemptAt, warnings: [...warnings, { code: "sync-failed", message: error instanceof Error ? error.message : String(error) }], upgradeInfo: null, apiDiagnostics: apiDiagnostics ?? existing.sync?.apiDiagnostics ?? null, retryQueue: { books: entries.length, entries }, progressFieldDiagnostics };
         existing.generator.generatedAt = (0, utils_1.nowIso)();
         await (0, atomic_writer_1.publishReadingData)(this.host.app, existing);
         existing.sync.publicationHealth = await this.collectPublicationHealth();
@@ -2758,16 +2788,15 @@ class WereadSettingTab extends obsidian_1.PluginSettingTab {
             button.setDisabled(true);
             clearError();
             try {
-                await this.plugin.testCandidateApiKey(pendingValue);
-                await this.plugin.saveApiKey(pendingValue);
+                const candidate = pendingValue;
+                await this.plugin.testCandidateApiKey(candidate);
+                await this.plugin.saveApiKey(candidate);
                 pendingValue = "";
                 this.display();
             }
             catch (error) {
-                const message = error?.code === "WRD_SKILL_UPGRADE_REQUIRED"
-                    ? "微信读书接口要求更新 Skill 协议。请升级 Weread Reading Dashboard 插件后重试；已保存的 API Key 不会被覆盖。"
-                    : error instanceof Error ? error.message : String(error);
-                setError(`验证失败，未覆盖已保存的 Key：${message}`);
+                const message = error instanceof Error ? error.message : String(error);
+                setError(error?.code === WRD_UPDATE_REQUIRED ? WRD_UPDATE_MESSAGE : `验证失败，未覆盖已保存的 Key：${message}`);
             }
             finally {
                 button.setDisabled(false);
@@ -2824,7 +2853,9 @@ class WereadSettingTab extends obsidian_1.PluginSettingTab {
                 await this.plugin.syncManager.fullSync();
             }
             catch (error) {
-                fullSyncError.textContent = `完整同步失败：${error instanceof Error ? error.message : String(error)}`;
+                fullSyncError.textContent = error?.code === WRD_UPDATE_REQUIRED
+                    ? WRD_UPDATE_MESSAGE
+                    : `完整同步失败：${error instanceof Error ? error.message : String(error)}`;
                 fullSyncError.hidden = false;
             }
             finally {
@@ -2853,7 +2884,9 @@ class WereadSettingTab extends obsidian_1.PluginSettingTab {
                 await this.plugin.syncManager.refreshPreferTimeDiagnostics();
             }
             catch (error) {
-                diagnosticsError.textContent = `诊断刷新失败：${error instanceof Error ? error.message : String(error)}`;
+                diagnosticsError.textContent = error?.code === WRD_UPDATE_REQUIRED
+                    ? WRD_UPDATE_MESSAGE
+                    : `诊断刷新失败：${error instanceof Error ? error.message : String(error)}`;
                 diagnosticsError.hidden = false;
             }
             finally {
@@ -4620,7 +4653,7 @@ class HomeRenderer {
   applyModel(nextModel, scopes = []) {
     this.model = nextModel;
     const selected = new Set(Array.isArray(scopes) ? scopes : [scopes]);
-    if (selected.has("header") && this.sourceStatusNode) this.sourceStatusNode.textContent = this.defaultSourceStatus();
+    if (selected.has("header") && this.sourceStatusNode) this.updateSyncStatus(this.plugin.syncController.state);
     if (selected.has("today")) this.replaceSection(".wrdn-today", "今日阅读", () => this.renderToday());
     if (selected.has("inspiration")) this.replaceSection(".wrdn-inspiration", "灵感回顾", () => this.renderInspiration());
     if (selected.has("insights")) this.replaceSection(".wrdn-insights", "知识与洞察", () => this.renderInsights());
@@ -4728,6 +4761,17 @@ class HomeRenderer {
   updateSyncStatus(state) {
     if (!this.sourceStatusNode || !this.refreshButton) return;
     const phase = String(state?.phase || "idle");
+    const showContact = phase === "failed" && state.status === "update-required";
+    // The normal header uses nowrap. Let the address wrap and remain selectable in narrow panes.
+    if (showContact) {
+      this.sourceStatusNode.style.setProperty("white-space", "normal", "important");
+      this.sourceStatusNode.style.overflowWrap = "anywhere";
+      this.sourceStatusNode.style.userSelect = "text";
+    } else {
+      this.sourceStatusNode.style.removeProperty("white-space");
+      this.sourceStatusNode.style.removeProperty("overflow-wrap");
+      this.sourceStatusNode.style.removeProperty("user-select");
+    }
     const busy = phase === "starting" || phase === "progress";
     this.refreshButton.classList.toggle("is-refreshing", busy);
     this.refreshButton.disabled = busy;
@@ -4738,6 +4782,7 @@ class HomeRenderer {
       const total = Number(state?.total ?? 0);
       this.sourceStatusNode.textContent = total > 0 ? `正在同步：${processed}/${total} 本` : "正在同步微信读书…";
     } else if (phase === "completed") this.sourceStatusNode.textContent = "同步完成，正在载入新数据…";
+    else if (showContact) this.sourceStatusNode.textContent = WRD_UPDATE_MESSAGE;
     else if (phase === "failed") this.sourceStatusNode.textContent = `同步失败：${String(state?.message || "请查看同步诊断")}`;
     else this.sourceStatusNode.textContent = this.defaultSourceStatus();
   }
